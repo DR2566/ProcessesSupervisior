@@ -16,7 +16,7 @@ import select
 import signal
 import time
 from subprocess import Popen, TimeoutExpired
-from typing import Callable
+from typing import Callable, Final
 
 from rich import box
 from rich.console import Console, RenderableType
@@ -129,17 +129,23 @@ class Stream:
 class SupervisedProcess:
 
     def __init__(self, process: Popen, name: str) -> None:
-        if process.stdout is None or process.stderr is None:
-            raise ValueError(f"{name}: Popen must use stdout=PIPE and stderr=PIPE")
+        self._check_input_conditions(process, name)
+
         self.process = process
         self.name = name
         self.pid: int = process.pid
         self.stdout_fd: int = process.stdout.fileno()
         self.stderr_fd: int = process.stderr.fileno()
+
+    def _check_input_conditions(self, process: Popen, name: str) -> None:
         try:
-            self._own_group = os.getpgid(self.pid) != os.getpgrp()
+            if process.stdout is None or process.stderr is None:
+                raise ValueError(f"{name}: Popen must use stdout=PIPE and stderr=PIPE")
+            if os.getpgid(process.pid) == os.getpgrp():
+                raise ValueError(f"{name}: Popen must use start_new_session=True")
+
         except ProcessLookupError:
-            self._own_group = False
+            raise ValueError(f"{name}: process is no longer running")
 
     def is_alive(self) -> bool:
         return self.process.poll() is None
@@ -147,11 +153,7 @@ class SupervisedProcess:
     def kill(self, force: bool = False) -> None:
         sig = signal.SIGKILL if force else signal.SIGTERM
         try:
-            if self._own_group:
-                # also reaches grandchildren; group id == leader pid
-                os.killpg(self.pid, sig)
-            elif self.is_alive():
-                os.kill(self.pid, sig)
+            os.killpg(self.pid, sig)  # self.pid == process group id
         except (ProcessLookupError, PermissionError):
             pass  # group empty, or (macOS) only an unreaped zombie left
 
@@ -166,7 +168,9 @@ class SupervisedProcess:
 
 # ---------------------------------------------------------------------------
 class ProcessesSupervisor:
-    GRACE_PERIOD = 10.0
+    GRACE_PERIOD: Final[float] = 10.0
+    MAX_KERNEL_BUFFER_SIZE: Final[int] = 2 ** 16
+
     _SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGCHLD)
 
     def __init__(self, processes: list[tuple[str, Popen]], echo: Callable[[str], None]):
@@ -211,7 +215,7 @@ class ProcessesSupervisor:
     # --- output handling ---------------------------------------------------
     def _read_fd(self, fd: int) -> None:
         stream = self._streams[fd]
-        chunk = os.read(fd, 65536)  # won't block, poll said it's readable
+        chunk = os.read(fd, self.MAX_KERNEL_BUFFER_SIZE)  # won't block, poll said it's readable
         if not chunk:  # EOF: the child closed its end
             stream.flush()
             self._poller.unregister(fd)
@@ -257,21 +261,23 @@ class ProcessesSupervisor:
             self._poll(100)  # keep forwarding output while they shut down
 
     def _terminate_processes(self) -> None:
+        self.echo("")
+        self.echo(f"⚠ ProcessesSupervisor: terminating all subprocesses...")
+
         self._kill_all_children()  # gracefully kill children
         self._wait_for_termination()  # wait for children termination
         self._kill_all_children(forcefully=True)  # kill all still alive children forcefully
-        self._reap_all_zombies()  # clean resources
+        self._reap_all_zombies()  # clean subprocesses resources
+        self._drain_remaining()  # clean kernel pipes
+
+        self.echo("✔ ProcessesSupervisor: all subprocesses terminated")
 
     # --- public ------------------------------------------------------------
     def supervise(self) -> None:
-        self._set_signal_handlers()
         try:
+            self._set_signal_handlers()
             self.printer.print_banner(self.processes)
             self._wait_for_activation_signal()
-            self.echo("")
-            self.echo("⚠ ProcessesSupervisor: signal received, terminating all subprocesses...")
-            self._terminate_processes()
-            self._drain_remaining()
-            self.echo("✔ ProcessesSupervisor: all subprocesses terminated")
         finally:
+            self._terminate_processes()
             self.activation_pipe.close()
