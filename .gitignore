@@ -10,3 +10,7 @@ wheels/
 .venv
 
 .idea
+
+skills
+
+__pycache__

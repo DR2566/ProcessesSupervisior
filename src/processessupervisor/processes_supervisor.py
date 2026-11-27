@@ -23,6 +23,8 @@ from rich.console import Console, RenderableType
 from rich.table import Table
 from rich.text import Text
 
+MAX_READ_SIZE: Final[int] = 2 ** 16
+
 
 # --- helpers ---------------------------------------------------------------
 class FormattedPrinter:
@@ -63,6 +65,8 @@ class Pipe:
 
         # open the pipe
         self.read_fd, self.write_fd = os.pipe()
+        os.set_blocking(self.read_fd, False)
+        os.set_blocking(self.write_fd, False)
 
     def close(self) -> None:
         if self.write_fd != -1:
@@ -70,14 +74,32 @@ class Pipe:
             self.write_fd = -1
 
         if self.read_fd != -1:
+            self.drain()  # possibly read remaining bytes
             os.close(self.read_fd)
             self.read_fd = -1
 
     def write(self, data: bytes) -> None:
-        os.write(self.write_fd, data)
+        if self.write_fd == -1:
+            return
+
+        try:
+            os.write(self.write_fd, data)
+
+        except BlockingIOError:
+            pass  # writing to the full pipe
 
     def read(self, size: int) -> bytes:
-        return os.read(self.read_fd, size)
+        if self.read_fd == -1:
+            return b""
+
+        try:
+            return os.read(self.read_fd, size)
+
+        except BlockingIOError:
+            return b""  # reading from the empty pipe
+
+    def drain(self) -> None:
+        self.read(MAX_READ_SIZE)
 
 
 class LineBuffer:
@@ -169,7 +191,6 @@ class SupervisedProcess:
 # ---------------------------------------------------------------------------
 class ProcessesSupervisor:
     GRACE_PERIOD: Final[float] = 10.0
-    MAX_KERNEL_BUFFER_SIZE: Final[int] = 2 ** 16
 
     _SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGCHLD)
 
@@ -182,7 +203,7 @@ class ProcessesSupervisor:
         self.activation_pipe = Pipe()
         self.processes: list[SupervisedProcess] = []
         self._streams: dict[int, Stream] = {}
-        self.awake: bool = False
+        self.terminating: bool = False
 
         # init poller
         self._poller = select.poll()
@@ -210,12 +231,14 @@ class ProcessesSupervisor:
             signal.signal(sig, self._signal_handler)
 
     def _signal_handler(self, sig, _) -> None:
-        self.activation_pipe.write(b"1")  # wake the poll loop
+        if not self.terminating:
+            self.activation_pipe.write(b"1")  # wake the poll loop
+            self.terminating = True
 
     # --- output handling ---------------------------------------------------
     def _read_fd(self, fd: int) -> None:
         stream = self._streams[fd]
-        chunk = os.read(fd, self.MAX_KERNEL_BUFFER_SIZE)  # won't block, poll said it's readable
+        chunk = os.read(fd, MAX_READ_SIZE)  # won't block, poll said it's readable
         if not chunk:  # EOF: the child closed its end
             stream.flush()
             self._poller.unregister(fd)
@@ -224,12 +247,10 @@ class ProcessesSupervisor:
         stream.feed(chunk)
 
     def _poll(self, timeout_ms: int | None) -> None:
-        """Drain whatever is readable. Returns True if the activation pipe fired."""
+        """Wait up to timeout_ms for events; forward child output, consume the activation pipe if it fired."""
         for fd, _event in self._poller.poll(timeout_ms):
             if fd == self.activation_pipe.read_fd:
-                self.activation_pipe.read(1)
                 self._poller.unregister(self.activation_pipe.read_fd)
-                self.awake = True
             else:
                 self._read_fd(fd)
 
@@ -240,7 +261,7 @@ class ProcessesSupervisor:
 
     def _wait_for_activation_signal(self) -> None:
         # forward STDOUT & STDERR until the activation signal fires
-        while not self.awake:
+        while not self.terminating:
             self._poll(None)
 
     # --- termination -------------------------------------------------------
@@ -261,8 +282,8 @@ class ProcessesSupervisor:
             self._poll(100)  # keep forwarding output while they shut down
 
     def _terminate_processes(self) -> None:
-        self.echo("")
-        self.echo(f"⚠ ProcessesSupervisor: terminating all subprocesses...")
+        self.terminating = True
+        self.echo("\n⚠ ProcessesSupervisor: terminating all subprocesses...")
 
         self._kill_all_children()  # gracefully kill children
         self._wait_for_termination()  # wait for children termination
@@ -279,5 +300,7 @@ class ProcessesSupervisor:
             self.printer.print_banner(self.processes)
             self._wait_for_activation_signal()
         finally:
-            self._terminate_processes()
-            self.activation_pipe.close()
+            try:
+                self._terminate_processes()
+            finally:
+                self.activation_pipe.close()
