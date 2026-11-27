@@ -37,7 +37,7 @@ class FormattedPrinter:
             self._console.print(renderable, **kwargs)
         return capture.get().rstrip("\n")
 
-    def print_lines(self, name: str, line: bytes, is_err: bool) -> None:
+    def print_line(self, name: str, line: bytes, is_err: bool) -> None:
         text = line.decode(errors="replace").rstrip("\r")  # CRLF -> LF
         row = Text(f"{name.ljust(self.name_column_width)} │ ")
         row.append(text, style="red" if is_err else None)
@@ -116,7 +116,7 @@ class Stream:
 
     def _print(self, lines: list[bytes]) -> None:
         for line in lines:
-            self._printer.print_lines(self.name, line, self.is_err)
+            self._printer.print_line(self.name, line, self.is_err)
 
     def feed(self, chunk: bytes) -> None:
         self._print(self._buffer.feed(chunk))
