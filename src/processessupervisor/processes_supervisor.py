@@ -314,6 +314,11 @@ class ProcessesSupervisor:
         if errors:
             raise ExceptionGroup("ProcessesSupervisor: multiple errors", errors)
 
+    def _final_clean(self) -> None:
+        self._processes = []
+        self._streams.clear()
+        self._terminating = False
+
     # --- output handling ---------------------------------------------------
     def _read_fd(self, fd: int) -> None:
         stream = self._streams[fd]
@@ -398,8 +403,6 @@ class ProcessesSupervisor:
         if not processes:
             raise ValueError("ProcessesSupervisor: No processes to supervise.")
 
-        self._terminating = False
-
         with Pipe() as self._activation_pipe, self._signal_handlers():
             try:
 
@@ -407,7 +410,7 @@ class ProcessesSupervisor:
                 self._register_processes(processes)
                 self._register_activation_pipe()
 
-                # init printer & print start banner
+                #  print start banner
                 self._printer.name_column_width = max(len(name) for name, _ in processes)
                 self._printer.print_start_banner(self._processes)
 
@@ -420,3 +423,5 @@ class ProcessesSupervisor:
                 finally:
                     # print end banner
                     self._printer.print_end_banner(self._processes)
+
+                    self._final_clean()
