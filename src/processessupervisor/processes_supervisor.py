@@ -56,7 +56,7 @@ class FormattedPrinter:
         row.append(text, style="red" if is_err else None)
         self._echo(self._render(row, soft_wrap=True))
 
-    def print_banner(self, processes: list[SupervisedProcess]) -> None:
+    def print_start_banner(self, processes: list[SupervisedProcess]) -> None:
         table = Table(title="ProcessesSupervisor", title_justify="left", box=box.SQUARE)
         table.add_column("Process")
         table.add_column("PID")
@@ -64,6 +64,32 @@ class FormattedPrinter:
             table.add_row(process.name, str(process.pid))
         for line in self._render(table).splitlines():
             self._echo(line)
+
+    def print_end_banner(self, processes: list[SupervisedProcess]) -> None:
+        table = Table(title="ProcessesSupervisor: results", title_justify="left", box=box.SQUARE)
+        table.add_column("Process")
+        table.add_column("PID")
+        table.add_column("Return code")
+        for process in processes:
+            table.add_row(process.name, str(process.pid), self._describe_returncode(process.returncode))
+        for line in self._render(table).splitlines():
+            self._echo(line)
+
+        if all(p.returncode is not None for p in processes):
+            self._echo("✔ ProcessesSupervisor: all subprocesses terminated")
+        else:
+            self._echo("✗ ProcessesSupervisor: some subprocesses are still running")
+
+    @staticmethod
+    def _describe_returncode(returncode: int | None) -> str:
+        if returncode is None:
+            return "still running"
+        if returncode < 0:  # killed by a signal
+            try:
+                return f"{returncode} ({signal.Signals(-returncode).name})"
+            except ValueError:
+                return str(returncode)
+        return str(returncode)
 
 
 class Pipe:
@@ -205,6 +231,9 @@ class SupervisedProcess:
         except TimeoutExpired:
             return False
 
+    @property
+    def returncode(self) -> int | None:
+        return self.process.poll()  # None while still running
 
 # ---------------------------------------------------------------------------
 class ProcessesSupervisor:
@@ -228,7 +257,7 @@ class ProcessesSupervisor:
         self._processes = []
 
         # need to put every process to the list to be able to terminate them
-        exception: Exception | None = None
+        errors: list[Exception] = []
         for name, process in processes:
             try:
                 # make SupervisedProcess
@@ -240,15 +269,14 @@ class ProcessesSupervisor:
                     self._poller.register(fd, select.POLLIN | select.POLLHUP)
                     self._streams[fd] = Stream(supervised_process.name, fd, is_err, self._printer)
             except Exception as e:
-                exception = e
+                errors.append(e)
                 # need to kill here, because it will not be in _processes list
                 try:
                     process.kill()  # not validated, so we can't trust its process group
                 except Exception as kill_error:
-                    self._echo(f"Killing unsupervisable process failed {kill_error}")
+                    self._echo(f"Killing unsupervisable process failed: {kill_error}")
 
-        if exception:
-            raise exception
+        self._raise_collected(errors)
 
     def _register_activation_pipe(self) -> None:
         self._poller.register(self._activation_pipe.read_fd, select.POLLIN)
@@ -276,6 +304,14 @@ class ProcessesSupervisor:
         finally:
             self._restore_signal_handlers()
 
+    # --- helpers ------------------------------------------------------------
+    def _raise_collected(self, errors: list[Exception]) -> None:
+        """Raise the single error as is, several errors as one ExceptionGroup."""
+        if len(errors) == 1:
+            raise errors[0]
+        if errors:
+            raise ExceptionGroup("ProcessesSupervisor: multiple errors", errors)
+
     # --- output handling ---------------------------------------------------
     def _read_fd(self, fd: int) -> None:
         stream = self._streams[fd]
@@ -295,9 +331,10 @@ class ProcessesSupervisor:
             else:
                 self._read_fd(fd)
 
-    def _drain_remaining(self) -> None:
+    def _drain_remaining(self, timeout: float = 2.0) -> None:
         # clean the kernel buffers after dead children's writes
-        while self._streams:
+        deadline = time.monotonic() + timeout
+        while self._streams and time.monotonic() < deadline:
             self._poll(100)
 
     def _wait_for_activation_signal(self) -> None:
@@ -307,27 +344,25 @@ class ProcessesSupervisor:
 
     # --- termination -------------------------------------------------------
     def _kill_all_children(self, forcefully: bool = False) -> None:
-        exception: Exception | None = None
+        errors: list[Exception] = []
         for process in self._processes:
             try:
                 process.kill(force=forcefully)
             except Exception as e:
-                exception = e
+                errors.append(e)
 
-        if exception:
-            raise exception
+        self._raise_collected(errors)
 
     def _reap_all_zombies(self) -> None:
-        exception: Exception | None = None
+        errors: list[Exception] = []
         for process in self._processes:
             try:
                 if not process.reap():
                     self._echo(f"  ✗ process {process.name} did not exit")
             except Exception as e:
-                exception = e
+                errors.append(e)
 
-        if exception:
-            raise exception
+        self._raise_collected(errors)
 
     def _wait_for_termination(self) -> None:
         deadline = time.monotonic() + self.GRACE_PERIOD
@@ -340,13 +375,21 @@ class ProcessesSupervisor:
         self._terminating = True
         self._echo("\n⚠ ProcessesSupervisor: terminating all subprocesses...")
 
-        self._kill_all_children()  # gracefully kill children
-        self._wait_for_termination()  # wait for children termination
-        self._kill_all_children(forcefully=True)  # kill all still alive children forcefully
-        self._reap_all_zombies()  # clean subprocesses resources
-        self._drain_remaining()  # clean kernel pipes
+        errors: list[Exception] = []
+        steps = (
+            self._kill_all_children,  # gracefully kill children
+            self._wait_for_termination,  # wait for children termination
+            lambda: self._kill_all_children(forcefully=True),  # kill all still alive children forcefully
+            self._reap_all_zombies,  # clean subprocesses resources
+            self._drain_remaining,  # clean kernel pipes
+        )
+        for step in steps:
+            try:
+                step()
+            except Exception as e:
+                errors.append(e)
 
-        self._echo("✔ ProcessesSupervisor: all subprocesses terminated")
+        self._raise_collected(errors)
 
     # --- public ------------------------------------------------------------
     def supervise(self, processes: list[tuple[str, Popen]]) -> None:
@@ -362,12 +405,16 @@ class ProcessesSupervisor:
                 self._register_processes(processes)
                 self._register_activation_pipe()
 
-                # init printer & print banner
+                # init printer & print start banner
                 self._printer.name_column_width = max(len(name) for name, _ in processes)
-                self._printer.print_banner(self._processes)
+                self._printer.print_start_banner(self._processes)
 
                 # supervise
                 self._wait_for_activation_signal()
             finally:
                 # clean
-                self._terminate_processes()
+                try:
+                    self._terminate_processes()
+                finally:
+                    # print end banner
+                    self._printer.print_end_banner(self._processes)
