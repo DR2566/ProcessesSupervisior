@@ -235,6 +235,7 @@ class SupervisedProcess:
     def returncode(self) -> int | None:
         return self.process.poll()  # None while still running
 
+
 # ---------------------------------------------------------------------------
 class ProcessesSupervisor:
     GRACE_PERIOD: Final[float] = 10.0
@@ -268,6 +269,7 @@ class ProcessesSupervisor:
                 for fd, is_err in ((supervised_process.stdout_fd, False), (supervised_process.stderr_fd, True)):
                     self._poller.register(fd, select.POLLIN | select.POLLHUP)
                     self._streams[fd] = Stream(supervised_process.name, fd, is_err, self._printer)
+
             except Exception as e:
                 errors.append(e)
                 # need to kill here, because it will not be in _processes list
@@ -293,8 +295,8 @@ class ProcessesSupervisor:
 
     def _signal_handler(self, sig, _) -> None:
         if not self._terminating:
+            self._terminating = True  # block further possible activating
             self._activation_pipe.write(b"1")  # wake the poll loop
-            self._terminating = True
 
     @contextmanager
     def _signal_handlers(self):
