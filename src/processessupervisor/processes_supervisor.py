@@ -195,23 +195,25 @@ class Stream:
 class SupervisedProcess:
 
     def __init__(self, process: Popen, name: str) -> None:
-        self._check_input_conditions(process, name)
-
         self.process = process
         self.name = name
         self.pid: int = process.pid
-        self.stdout_fd: int = process.stdout.fileno()
-        self.stderr_fd: int = process.stderr.fileno()
+        self.stdout_fd: int = -1
+        self.stderr_fd: int = -1
+        self.is_owning_group: bool = False
 
-    def _check_input_conditions(self, process: Popen, name: str) -> None:
-        try:
-            if process.stdout is None or process.stderr is None:
-                raise ValueError(f"{name}: Popen must use stdout=PIPE and stderr=PIPE")
-            if os.getpgid(process.pid) == os.getpgrp():
-                raise ValueError(f"{name}: Popen must use start_new_session=True")
-
-        except ProcessLookupError:
+    def validate(self) -> None:
+        process, name = self.process, self.name
+        if process.poll() is not None:
             raise ValueError(f"{name}: process is no longer running")
+        if process.stdout is None or process.stderr is None:
+            raise ValueError(f"{name}: Popen must use stdout=PIPE and stderr=PIPE")
+        if os.getpgid(self.pid) != self.pid:  # if this child is not the owner of the child's group
+            raise ValueError(f"{name}: Popen must use start_new_session=True")
+
+        self.stdout_fd = process.stdout.fileno()
+        self.stderr_fd = process.stderr.fileno()
+        self.is_owning_group = True
 
     def is_alive(self) -> bool:
         return self.process.poll() is None
@@ -219,9 +221,12 @@ class SupervisedProcess:
     def kill(self, force: bool = False) -> None:
         sig = signal.SIGKILL if force else signal.SIGTERM
         try:
-            os.killpg(self.pid, sig)  # self.pid == process group id
+            if self.is_owning_group:
+                os.killpg(self.pid, sig)  # kill the whole child's group
+            elif self.is_alive():
+                os.kill(self.pid, sig)  # kill the child itself, but only if the child is still alive
         except (ProcessLookupError, PermissionError):
-            pass  # group empty, or (macOS) only an unreaped zombie left
+            pass
 
     def reap(self, timeout: float = 2.0) -> bool:
         """Collect the exit status & release sources. Returns False if the process is still alive."""
@@ -230,6 +235,17 @@ class SupervisedProcess:
             return True
         except TimeoutExpired:
             return False
+
+    def close_fds(self) -> None:
+        errors: list[Exception] = []
+        for f in (self.process.stdout, self.process.stderr):
+            if f is not None and not f.closed:
+                try:
+                    f.close()
+                except Exception as e:
+                    errors.append(e)  # need to still try the other pipe
+        if errors:
+            raise errors[0] if len(errors) == 1 else ExceptionGroup("close failed", errors)
 
     @property
     def returncode(self) -> int | None:
@@ -250,33 +266,23 @@ class ProcessesSupervisor:
         self._streams: dict[int, Stream] = {}
         self._old_handlers: dict[int, Any] = {}
         self._terminating: bool = False
-        self._poller = select.poll()
+        self._poller: select.poll | None = None
 
     # --- setup -------------------------------------------------------------
     def _register_processes(self, processes: list[tuple[str, Popen]]) -> None:
-        # register processes & their streams
-        self._processes = []
+        # wrap everything first: cannot fail, so every child is now killable
+        self._processes = [SupervisedProcess(process, name) for name, process in processes]
 
-        # need to put every process to the list to be able to terminate them
+        # validate + register streams; failures are collected and raised
         errors: list[Exception] = []
-        for name, process in processes:
+        for supervised_process in self._processes:
             try:
-                # make SupervisedProcess
-                supervised_process = SupervisedProcess(process, name)
-                self._processes.append(supervised_process)
-
-                # get its streams
+                supervised_process.validate()
                 for fd, is_err in ((supervised_process.stdout_fd, False), (supervised_process.stderr_fd, True)):
                     self._poller.register(fd, select.POLLIN | select.POLLHUP)
                     self._streams[fd] = Stream(supervised_process.name, fd, is_err, self._printer)
-
             except Exception as e:
                 errors.append(e)
-                # need to kill here, because it will not be in _processes list
-                try:
-                    process.kill()  # not validated, so we can't trust its process group
-                except Exception as kill_error:
-                    self._echo(f"Killing unsupervisable process failed: {kill_error}")
 
         self._raise_collected(errors)
 
@@ -294,6 +300,7 @@ class ProcessesSupervisor:
         self._old_handlers.clear()
 
     def _signal_handler(self, sig, _) -> None:
+        """Callback when signal is received."""
         if not self._terminating:
             self._terminating = True  # block further possible activating
             self._activation_pipe.write(b"1")  # wake the poll loop
@@ -314,10 +321,23 @@ class ProcessesSupervisor:
         if errors:
             raise ExceptionGroup("ProcessesSupervisor: multiple errors", errors)
 
+    def _close_fds(self) -> None:  # ProcessesSupervisor
+        errors: list[Exception] = []
+        for process in self._processes:
+            try:
+                process.close_fds()
+            except Exception as e:
+                errors.append(e)
+
+        self._raise_collected(errors)
+
     def _final_clean(self) -> None:
-        self._processes = []
-        self._streams.clear()
-        self._terminating = False
+        try:
+            self._close_fds()
+        finally:
+            self._terminating = False
+            self._streams.clear()
+            self._processes = []
 
     # --- output handling ---------------------------------------------------
     def _read_fd(self, fd: int) -> None:
@@ -405,6 +425,9 @@ class ProcessesSupervisor:
 
         with Pipe() as self._activation_pipe, self._signal_handlers():
             try:
+
+                # init poller
+                self._poller = select.poll()
 
                 # register everything
                 self._register_processes(processes)

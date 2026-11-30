@@ -10,9 +10,10 @@ def echo(text: str) -> None:
 
 def main() -> int:
     commands = [
-        # ("never_ending", ["python", "./test_programs/never_ending.py"]),
-        # ("ret_val_42", ["python", "./test_programs/ret_val_42.py"]),
-        ("parent", ["python", "./test_programs/cascading/parent.py"])
+        ("never_ending", ["python", "./test_programs/never_ending.py"]),
+        ("ret_val_42", ["python", "./test_programs/ret_val_42.py"]),
+        # ("parent", ["python", "./test_programs/cascading/parent.py"])
+        ("disobedient", ["python", "./test_programs/disobedient.py"])
     ]
 
     processes = [
