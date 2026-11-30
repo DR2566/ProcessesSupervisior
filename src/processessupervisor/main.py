@@ -18,7 +18,7 @@ def main() -> int:
         for name, cmd in commands
     ]
 
-    ProcessesSupervisor(processes, echo).supervise()
+    ProcessesSupervisor(echo).supervise(processes)
     return 0
 
 

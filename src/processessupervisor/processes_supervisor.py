@@ -16,22 +16,33 @@ import select
 import signal
 import time
 from subprocess import Popen, TimeoutExpired
-from typing import Callable, Final
+from typing import Callable, Final, Any
+from contextlib import contextmanager
 
 from rich import box
 from rich.console import Console, RenderableType
 from rich.table import Table
 from rich.text import Text
 
+from types import TracebackType
+
 MAX_READ_SIZE: Final[int] = 2 ** 16
 
 
 # --- helpers ---------------------------------------------------------------
 class FormattedPrinter:
-    def __init__(self, echo: Callable[[str], None], name_column_width: int) -> None:
+    def __init__(self, echo: Callable[[str], None]) -> None:
         self._console = Console()
         self._echo = echo
-        self.name_column_width = name_column_width
+        self._name_column_width: int = 0
+
+    @property
+    def name_column_width(self) -> int:
+        return self._name_column_width
+
+    @name_column_width.setter
+    def name_column_width(self, column_width: int) -> None:
+        self._name_column_width = column_width
 
     def _render(self, renderable: RenderableType, **kwargs) -> str:
         """Render a rich object to a string (ANSI codes if the terminal supports it)."""
@@ -74,7 +85,7 @@ class Pipe:
             self.write_fd = -1
 
         if self.read_fd != -1:
-            self.drain()  # possibly read remaining bytes
+            self._drain()  # possibly read remaining bytes
             os.close(self.read_fd)
             self.read_fd = -1
 
@@ -98,8 +109,15 @@ class Pipe:
         except BlockingIOError:
             return b""  # reading from the empty pipe
 
-    def drain(self) -> None:
+    def _drain(self) -> None:
         self.read(MAX_READ_SIZE)
+
+    def __enter__(self) -> Pipe:
+        return self
+
+    def __exit__(self, exc_type: type[BaseException] | None, exc_val: BaseException | None,
+                 exc_tb: TracebackType | None) -> None:
+        self.close()
 
 
 class LineBuffer:
@@ -191,49 +209,72 @@ class SupervisedProcess:
 # ---------------------------------------------------------------------------
 class ProcessesSupervisor:
     GRACE_PERIOD: Final[float] = 10.0
-
     _SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGCHLD)
 
-    def __init__(self, processes: list[tuple[str, Popen]], echo: Callable[[str], None]):
-        if not processes:
-            raise ValueError("no processes to supervise")
+    def __init__(self, echo: Callable[[str], None]):
 
-        self.echo = echo
-        self.printer = FormattedPrinter(echo, max(len(name) for name, _ in processes))
-        self.activation_pipe = Pipe()
-        self.processes: list[SupervisedProcess] = []
+        self._echo: Callable[[str], None] = echo
+        self._printer: FormattedPrinter = FormattedPrinter(self._echo)
+        self._activation_pipe: Pipe | None = None
+        self._processes: list[SupervisedProcess] = []
         self._streams: dict[int, Stream] = {}
-        self.terminating: bool = False
-
-        # init poller
+        self._old_handlers: dict[int, Any] = {}
+        self._terminating: bool = False
         self._poller = select.poll()
 
-        # register activation pipe
-        self._register_activation_pipe()
-
-        # register supervised processes
-        for name, process in processes:
-            self._register_process(SupervisedProcess(process, name))
-
     # --- setup -------------------------------------------------------------
-    def _register_process(self, process: SupervisedProcess) -> None:
-        # register processes' streams
-        for fd, is_err in ((process.stdout_fd, False), (process.stderr_fd, True)):
-            self._poller.register(fd, select.POLLIN | select.POLLHUP)
-            self._streams[fd] = Stream(process.name, fd, is_err, self.printer)
-        self.processes.append(process)
+    def _register_processes(self, processes: list[tuple[str, Popen]]) -> None:
+        # register processes & their streams
+        self._processes = []
+
+        # need to put every process to the list to be able to terminate them
+        exception: Exception | None = None
+        for name, process in processes:
+            try:
+                # make SupervisedProcess
+                supervised_process = SupervisedProcess(process, name)
+                self._processes.append(supervised_process)
+
+                # get its streams
+                for fd, is_err in ((supervised_process.stdout_fd, False), (supervised_process.stderr_fd, True)):
+                    self._poller.register(fd, select.POLLIN | select.POLLHUP)
+                    self._streams[fd] = Stream(supervised_process.name, fd, is_err, self._printer)
+            except Exception as e:
+                exception = e
+                # need to kill here, because it will not be in _processes list
+                try:
+                    process.kill()  # not validated, so we can't trust its process group
+                except Exception as kill_error:
+                    self._echo(f"Killing unsupervisable process failed {kill_error}")
+
+        if exception:
+            raise exception
 
     def _register_activation_pipe(self) -> None:
-        self._poller.register(self.activation_pipe.read_fd, select.POLLIN)
+        self._poller.register(self._activation_pipe.read_fd, select.POLLIN)
 
     def _set_signal_handlers(self) -> None:
         for sig in self._SIGNALS:
-            signal.signal(sig, self._signal_handler)
+            self._old_handlers[sig] = signal.signal(sig, self._signal_handler)
+
+    def _restore_signal_handlers(self) -> None:
+        for sig, handler in self._old_handlers.items():
+            signal.signal(sig, handler if handler is not None else signal.SIG_DFL)
+
+        self._old_handlers.clear()
 
     def _signal_handler(self, sig, _) -> None:
-        if not self.terminating:
-            self.activation_pipe.write(b"1")  # wake the poll loop
-            self.terminating = True
+        if not self._terminating:
+            self._activation_pipe.write(b"1")  # wake the poll loop
+            self._terminating = True
+
+    @contextmanager
+    def _signal_handlers(self):
+        try:
+            self._set_signal_handlers()
+            yield
+        finally:
+            self._restore_signal_handlers()
 
     # --- output handling ---------------------------------------------------
     def _read_fd(self, fd: int) -> None:
@@ -249,8 +290,8 @@ class ProcessesSupervisor:
     def _poll(self, timeout_ms: int | None) -> None:
         """Wait up to timeout_ms for events; forward child output, consume the activation pipe if it fired."""
         for fd, _event in self._poller.poll(timeout_ms):
-            if fd == self.activation_pipe.read_fd:
-                self._poller.unregister(self.activation_pipe.read_fd)
+            if fd == self._activation_pipe.read_fd:
+                self._poller.unregister(self._activation_pipe.read_fd)
             else:
                 self._read_fd(fd)
 
@@ -261,29 +302,43 @@ class ProcessesSupervisor:
 
     def _wait_for_activation_signal(self) -> None:
         # forward STDOUT & STDERR until the activation signal fires
-        while not self.terminating:
+        while not self._terminating:
             self._poll(None)
 
     # --- termination -------------------------------------------------------
     def _kill_all_children(self, forcefully: bool = False) -> None:
-        for process in self.processes:
-            process.kill(force=forcefully)
+        exception: Exception | None = None
+        for process in self._processes:
+            try:
+                process.kill(force=forcefully)
+            except Exception as e:
+                exception = e
+
+        if exception:
+            raise exception
 
     def _reap_all_zombies(self) -> None:
-        for process in self.processes:
-            if not process.reap():
-                self.echo(f"  ✗ process {process.name} did not exit")
+        exception: Exception | None = None
+        for process in self._processes:
+            try:
+                if not process.reap():
+                    self._echo(f"  ✗ process {process.name} did not exit")
+            except Exception as e:
+                exception = e
+
+        if exception:
+            raise exception
 
     def _wait_for_termination(self) -> None:
         deadline = time.monotonic() + self.GRACE_PERIOD
         while time.monotonic() < deadline:
-            if not any(p.is_alive() for p in self.processes):
+            if not any(p.is_alive() for p in self._processes):
                 break
             self._poll(100)  # keep forwarding output while they shut down
 
     def _terminate_processes(self) -> None:
-        self.terminating = True
-        self.echo("\n⚠ ProcessesSupervisor: terminating all subprocesses...")
+        self._terminating = True
+        self._echo("\n⚠ ProcessesSupervisor: terminating all subprocesses...")
 
         self._kill_all_children()  # gracefully kill children
         self._wait_for_termination()  # wait for children termination
@@ -291,16 +346,28 @@ class ProcessesSupervisor:
         self._reap_all_zombies()  # clean subprocesses resources
         self._drain_remaining()  # clean kernel pipes
 
-        self.echo("✔ ProcessesSupervisor: all subprocesses terminated")
+        self._echo("✔ ProcessesSupervisor: all subprocesses terminated")
 
     # --- public ------------------------------------------------------------
-    def supervise(self) -> None:
-        try:
-            self._set_signal_handlers()
-            self.printer.print_banner(self.processes)
-            self._wait_for_activation_signal()
-        finally:
+    def supervise(self, processes: list[tuple[str, Popen]]) -> None:
+        if not processes:
+            raise ValueError("ProcessesSupervisor: No processes to supervise.")
+
+        self._terminating = False
+
+        with Pipe() as self._activation_pipe, self._signal_handlers():
             try:
-                self._terminate_processes()
+
+                # register everything
+                self._register_processes(processes)
+                self._register_activation_pipe()
+
+                # init printer & print banner
+                self._printer.name_column_width = max(len(name) for name, _ in processes)
+                self._printer.print_banner(self._processes)
+
+                # supervise
+                self._wait_for_activation_signal()
             finally:
-                self.activation_pipe.close()
+                # clean
+                self._terminate_processes()
